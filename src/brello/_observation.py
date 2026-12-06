@@ -107,6 +107,7 @@ class Observation:
             "id": self._event_id(),
             "type": "llm.request",
             "provider": self._provider,
+            "endpointKind": self.endpoint,
             "model": self._resolved_model if self._resolved_model is not None else self._requested_model,
             "occurredAt": self._occurred_at,
             "durationMs": round(max(0, time.monotonic() - self._started) * 1000),

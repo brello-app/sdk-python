@@ -64,15 +64,15 @@ The context follows the current async task. You can set defaults on `wrap()`. Pa
 
 ### Track model versions and fallback attempts
 
-Events include the normalized request model as `requestedModel` and the model ID reported by the provider as `resolvedModel` when available. The existing `model` field uses the response model ID when available and the requested model ID otherwise.
+Events include the endpoint as `endpointKind`, the normalized request model as `requestedModel` and the model ID reported by the provider as `resolvedModel` when available. The existing `model` field uses the response model ID when available and the requested model ID otherwise.
 
-Generate one opaque ID per application operation, including operations that succeed on the first try.
+Generate one opaque ID of up to 128 characters per application operation, including operations that succeed on the first try. Use one-based attempt indexes from 1 through 100.
 
 ~~~python
 from uuid import uuid4
 
 logical_request_id = str(uuid4())
-with brello.with_context(logical_request_id=logical_request_id, attempt_index=0, attempt_kind="primary"):
+with brello.with_context(logical_request_id=logical_request_id, attempt_index=1, attempt_kind="primary"):
     result = primary.responses.create(**params)
 ~~~
 

@@ -58,10 +58,10 @@ class SdkTests(unittest.TestCase):
 
         with sdk_with_request(capture) as sdk:
             client = sdk.wrap(SimpleNamespace(responses=SimpleNamespace(create=create)))
-            with sdk.with_context(logical_request_id="operation", attempt_index=0, attempt_kind="primary"):
+            with sdk.with_context(logical_request_id="operation", attempt_index=1, attempt_kind="primary"):
                 with self.assertRaises(RuntimeError):
                     client.responses.create(model="primary-alias")
-            with sdk.with_context(logical_request_id="operation", attempt_index=1, attempt_kind="fallback"):
+            with sdk.with_context(logical_request_id="operation", attempt_index=2, attempt_kind="fallback"):
                 client.responses.create(model="backup-alias")
             client.responses.create(model="unscoped")
             sdk.flush()
@@ -73,10 +73,36 @@ class SdkTests(unittest.TestCase):
                          ("backup-version", "backup-alias", "backup-version"))
         self.assertEqual(
             [(event["logicalRequestId"], event["attemptIndex"], event["attemptKind"]) for event in (primary, fallback)],
-            [("operation", 0, "primary"), ("operation", 1, "fallback")],
+            [("operation", 1, "primary"), ("operation", 2, "fallback")],
         )
+        self.assertTrue(all(event["endpointKind"] == "responses" for event in capture.events))
         self.assertNotIn("logicalRequestId", unscoped)
         self.assertNotIn("private", json.dumps(capture.events))
+
+    def test_invalid_attempt_metadata_does_not_discard_provider_events(self):
+        capture = Capture()
+        logical_id = "x" * 128
+
+        with sdk_with_request(capture) as sdk:
+            client = sdk.wrap(SimpleNamespace(embeddings=SimpleNamespace(create=lambda **params: params)))
+            for request_id, index, kind in (
+                (logical_id, 100, "retry"),
+                (logical_id + "x", 1, "primary"),
+                (logical_id, 0, "primary"),
+                (logical_id, 2, "primary"),
+                (logical_id, 1, "fallback"),
+                (logical_id, 101, "retry"),
+            ):
+                with sdk.with_context(logical_request_id=request_id, attempt_index=index, attempt_kind=kind):
+                    client.embeddings.create(model="example")
+            sdk.flush()
+
+        self.assertEqual(
+            [(event.get("logicalRequestId"), event.get("attemptIndex"), event.get("attemptKind"), event["endpointKind"])
+             for event in capture.events],
+            [(logical_id, 100, "retry", "embeddings"), (None, None, None, "embeddings")]
+            + [(logical_id, None, None, "embeddings")] * 4,
+        )
 
     def test_disabled_collection_survives_refresh_failure_until_explicitly_enabled(self):
         capture = Capture()
