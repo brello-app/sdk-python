@@ -10,7 +10,7 @@ import logging
 import math
 import os
 import re
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 from zlib import crc32
 
@@ -20,6 +20,7 @@ from ._transport import Transport
 from ._wrap import wrap_client
 
 T = TypeVar("T")
+AttemptKind = Literal["primary", "retry", "fallback"]
 _DEFAULT_BASE_URL = "https://api.brello.app/v1"
 _ISSUED = re.compile(r"(brl_(live|test)_|brello_)[A-Za-z0-9_-]{43}")
 _CHECKSUM = re.compile(r"(brl_(live|test)_[A-Za-z0-9_-]{43})_([0-9a-f]{8})")
@@ -72,9 +73,14 @@ def _warn(message: str) -> None:
 
 
 def _context_fields(end_user: Mapping[str, str] | bool | None, feature: str | None,
-                    attributes: Mapping[str, str | int | float | bool] | bool | None) -> dict[str, Any]:
-    return {key: value for key, value in (("endUser", end_user), ("feature", feature), ("attributes", attributes))
-            if value is not None}
+                    attributes: Mapping[str, str | int | float | bool] | bool | None,
+                    logical_request_id: str | None, attempt_index: int | None,
+                    attempt_kind: AttemptKind | None) -> dict[str, Any]:
+    fields = {
+        "endUser": end_user, "feature": feature, "attributes": attributes,
+        "logicalRequestId": logical_request_id, "attemptIndex": attempt_index, "attemptKind": attempt_kind,
+    }
+    return {key: value for key, value in fields.items() if value is not None}
 
 
 class Brello:
@@ -122,12 +128,14 @@ class Brello:
         self, client: T, *, end_user: Mapping[str, str] | bool | None = None, feature: str | None = None,
         attributes: Mapping[str, str | int | float | bool] | bool | None = None,
         provider: GoogleProvider | None = None,
+        logical_request_id: str | None = None, attempt_index: int | None = None,
+        attempt_kind: AttemptKind | None = None,
     ) -> T:
         """Keep the wrapped provider client's type and normal method signatures."""
         transport = self._transport
         if not transport:
             return client
-        defaults = _context_fields(end_user, feature, attributes)
+        defaults = _context_fields(end_user, feature, attributes, logical_request_id, attempt_index, attempt_kind)
 
         def context() -> dict[str, Any]:
             values = {**defaults, **(self._context.get() or {})}
@@ -142,9 +150,12 @@ class Brello:
     def with_context(
         self, *, end_user: Mapping[str, str] | bool | None = None, feature: str | None = None,
         attributes: Mapping[str, str | int | float | bool] | bool | None = None,
+        logical_request_id: str | None = None, attempt_index: int | None = None,
+        attempt_kind: AttemptKind | None = None,
     ) -> Iterator[None]:
         """Apply event metadata to provider calls inside this context."""
-        token = self._context.set({**(self._context.get() or {}), **_context_fields(end_user, feature, attributes)})
+        fields = _context_fields(end_user, feature, attributes, logical_request_id, attempt_index, attempt_kind)
+        token = self._context.set({**(self._context.get() or {}), **fields})
         try:
             yield
         finally:

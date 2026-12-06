@@ -48,6 +48,36 @@ class Capture:
 
 
 class SdkTests(unittest.TestCase):
+    def test_delivers_model_identity_and_correlates_attempts(self):
+        capture = Capture()
+
+        def create(*, model):
+            if model == "primary-alias":
+                raise RuntimeError("private error body")
+            return {"model": "backup-version", "output": "private response"}
+
+        with sdk_with_request(capture) as sdk:
+            client = sdk.wrap(SimpleNamespace(responses=SimpleNamespace(create=create)))
+            with sdk.with_context(logical_request_id="operation", attempt_index=0, attempt_kind="primary"):
+                with self.assertRaises(RuntimeError):
+                    client.responses.create(model="primary-alias")
+            with sdk.with_context(logical_request_id="operation", attempt_index=1, attempt_kind="fallback"):
+                client.responses.create(model="backup-alias")
+            client.responses.create(model="unscoped")
+            sdk.flush()
+
+        primary, fallback, unscoped = capture.events
+        self.assertEqual((primary["model"], primary["requestedModel"]), ("primary-alias", "primary-alias"))
+        self.assertNotIn("resolvedModel", primary)
+        self.assertEqual((fallback["model"], fallback["requestedModel"], fallback["resolvedModel"]),
+                         ("backup-version", "backup-alias", "backup-version"))
+        self.assertEqual(
+            [(event["logicalRequestId"], event["attemptIndex"], event["attemptKind"]) for event in (primary, fallback)],
+            [("operation", 0, "primary"), ("operation", 1, "fallback")],
+        )
+        self.assertNotIn("logicalRequestId", unscoped)
+        self.assertNotIn("private", json.dumps(capture.events))
+
     def test_disabled_collection_survives_refresh_failure_until_explicitly_enabled(self):
         capture = Capture()
         settings = iter([

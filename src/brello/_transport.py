@@ -291,7 +291,7 @@ class Transport:
             return self._split(active)
         if self._debug:
             visible = events if self._debug_include_context else [
-                {key: "[masked]" if key in ("endUser", "attributes") else value
+                {key: "[masked]" if key in ("endUser", "attributes", "logicalRequestId") else value
                  for key, value in event.items()} for event in events
             ]
             self._log(logging.DEBUG, "Sending events", visible)

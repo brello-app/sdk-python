@@ -80,6 +80,14 @@ def safe_context(context: Mapping[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     if feature := text(context.get("feature"), 64):
         result["feature"] = feature
+    logical_request_id = text(context.get("logicalRequestId"), 256)
+    if logical_request_id and logical_request_id.strip() and "\0" not in logical_request_id:
+        result["logicalRequestId"] = logical_request_id
+        attempt_index = count(context.get("attemptIndex"))
+        attempt_kind = context.get("attemptKind")
+        if attempt_index is not None and attempt_kind in ("primary", "retry", "fallback"):
+            result["attemptIndex"] = attempt_index
+            result["attemptKind"] = attempt_kind
     user = context.get("endUser")
     if isinstance(user, Mapping):
         identifier = text(user.get("id"), 256)

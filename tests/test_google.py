@@ -53,7 +53,8 @@ class GoogleTests(unittest.IsolatedAsyncioTestCase):
     async def test_lazy_streams_record_final_usage_cancellation_and_errors_once(self):
         capture = Capture()
         chunks = [
-            {"usage_metadata": {"prompt_token_count": 8, "candidates_token_count": 2}},
+            {"model_version": "models/gemini-version",
+             "usage_metadata": {"prompt_token_count": 8, "candidates_token_count": 2}},
             {"usage_metadata": {"prompt_token_count": 8, "candidates_token_count": 5, "total_token_count": 13,
                                 "traffic_type": "PROVISIONED_THROUGHPUT"}},
             {},
@@ -100,7 +101,10 @@ class GoogleTests(unittest.IsolatedAsyncioTestCase):
 
         first, cancelled, error, last = capture.events
         self.assertEqual([event["status"] for event in capture.events], ["success", "cancelled", "error", "success"])
-        self.assertEqual(first["model"], "gemini-example")
+        for event in capture.events:
+            self.assertEqual(event["requestedModel"], "gemini-example")
+            self.assertEqual(event["resolvedModel"], "gemini-version")
+            self.assertEqual(event["model"], "gemini-version")
         self.assertEqual(first["usage"], {"inputTokens": 8, "outputTokens": 5})
         self.assertEqual(first["billing"], {"serviceTier": "provisioned_throughput"})
         self.assertEqual(last["usage"], first["usage"])

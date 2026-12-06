@@ -24,7 +24,7 @@ class GoogleObservation(Observation):
 
     def _metadata(self, result: Any) -> None:
         if model := text(field(result, "model_version"), 256):
-            self._model = model_id(model)
+            self._resolved_model = model_id(model)
         self._request_id = self._request_id or text(field(result, "response_id"), 256)
         usage = field(result, "usage_metadata")
         self._service_tier = service_tier(usage) or self._service_tier

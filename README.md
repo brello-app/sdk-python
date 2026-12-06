@@ -62,6 +62,22 @@ with brello.with_context(end_user={"id": "user_123"}, feature="summarize", attri
 
 The context follows the current async task. You can set defaults on `wrap()`. Pass `end_user=False` or `attributes=False` to suppress those fields. Brello sends those fields when the project permits collection. To send a project-scoped HMAC, set `hash_end_user_id=True`. The SDK omits the user identifier until the server provides hashing configuration.
 
+### Track model versions and fallback attempts
+
+Events include the normalized request model as `requestedModel` and the model ID reported by the provider as `resolvedModel` when available. The existing `model` field uses the response model ID when available and the requested model ID otherwise.
+
+Generate one opaque ID per application operation, including operations that succeed on the first try.
+
+~~~python
+from uuid import uuid4
+
+logical_request_id = str(uuid4())
+with brello.with_context(logical_request_id=logical_request_id, attempt_index=0, attempt_kind="primary"):
+    result = primary.responses.create(**params)
+~~~
+
+When your router starts another attempt, reuse the ID, increment the index, and set `attempt_kind` to `"retry"` or `"fallback"`. Events send these values as `logicalRequestId`, `attemptIndex`, and `attemptKind`. A provider SDK's internal retries are included in the wrapped call's duration. Use an opaque ID without personal data or request content.
+
 ## Configure delivery
 
 | Constructor option | Environment variable | Behavior |
@@ -72,7 +88,7 @@ The context follows the current async task. You can set defaults on `wrap()`. Pa
 | `service_name` | `BRELLO_SERVICE_NAME` | Sets the `serviceName` attribute when attribute collection is enabled |
 | `enabled` | `BRELLO_ENABLED` | Use `false` or `0` in the environment to disable delivery |
 | `debug` | `BRELLO_DEBUG` | Use `true` or `1` and enable INFO logging for the `brello` logger to inspect delivery |
-| `debug_include_context` | | Includes user and attribute values in debug logs. Use with local test data |
+| `debug_include_context` | | Includes user, attribute, and logical request ID values in debug logs. Use with local test data |
 
 Explicit options take precedence. On self-hosted deployments, include the `/v1` prefix in your URL. Use HTTPS outside loopback development.
 

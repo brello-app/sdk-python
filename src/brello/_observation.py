@@ -20,7 +20,8 @@ class Observation:
     def __init__(self, endpoint: str, model: str, context: dict[str, Any], record: Record, *, provider: str) -> None:
         self.endpoint = endpoint
         self._provider = provider
-        self._model = model
+        self._requested_model = model
+        self._resolved_model: str | None = None
         self._context = context
         self._record = record
         self._started = time.monotonic()
@@ -31,7 +32,7 @@ class Observation:
         self.done = False
 
     def _metadata(self, result: Any) -> None:
-        self._model = text(field(result, "model"), 256) or self._model
+        self._resolved_model = text(field(result, "model"), 256) or self._resolved_model
         self._request_id = self._request_id or text(field(result, "_request_id"), 256)
         self._service_tier = text(field(result, "service_tier"), 64) or self._service_tier
         usage = field(result, "usage")
@@ -106,12 +107,16 @@ class Observation:
             "id": self._event_id(),
             "type": "llm.request",
             "provider": self._provider,
-            "model": self._model,
+            "model": self._resolved_model if self._resolved_model is not None else self._requested_model,
             "occurredAt": self._occurred_at,
             "durationMs": round(max(0, time.monotonic() - self._started) * 1000),
             "status": status,
             "usage": self._normalized_usage() if use_usage else None,
         }
+        if self._requested_model:
+            event["requestedModel"] = self._requested_model
+        if self._resolved_model:
+            event["resolvedModel"] = self._resolved_model
         if request_id:
             event["providerRequestId"] = request_id
         if billing := self._billing():
