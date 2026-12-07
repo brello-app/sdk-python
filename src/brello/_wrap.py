@@ -51,16 +51,18 @@ def _invoke(method: Callable[..., Any], observation: Observation, convert: Calla
 
 
 class _Stream:
-    def __init__(self, stream: Any, observation: Observation) -> None:
+    def __init__(self, stream: Any, observation: Observation, start: Callable[[], None] | None = None) -> None:
         self._stream = stream
         self._observation = observation
         self._iterator: Any = None
+        self._start = start
         _safe(observation.stream_headers, stream)
 
     def __iter__(self) -> "_Stream":
         return self
 
     def __next__(self) -> Any:
+        self._check_start()
         try:
             if self._iterator is None:
                 self._iterator = iter(self._stream)
@@ -78,6 +80,7 @@ class _Stream:
         return self
 
     async def __anext__(self) -> Any:
+        self._check_start()
         try:
             if self._iterator is None:
                 self._iterator = aiter(self._stream)
@@ -91,10 +94,17 @@ class _Stream:
         _safe(self._observation.chunk, value)
         return value
 
+    def _check_start(self) -> None:
+        if self._start is not None:
+            self._start()
+            self._start = None
+
     def __enter__(self) -> "_Stream":
+        self._check_start()
         return _invoke(self._stream.__enter__, self._observation, self._entered)
 
     async def __aenter__(self) -> "_Stream":
+        self._check_start()
         return await _invoke(self._stream.__aenter__, self._observation, self._entered)
 
     def _entered(self, stream: Any) -> "_Stream":
@@ -228,14 +238,17 @@ class _Stream:
 
 
 class _RawManager:
-    def __init__(self, manager: Any, observation: Observation) -> None:
+    def __init__(self, manager: Any, observation: Observation, before_call: Callable[[], None]) -> None:
         self._manager = manager
+        self._before_call = before_call
         self._observation = observation
 
     def __enter__(self) -> Any:
+        self._before_call()
         return _invoke(self._manager.__enter__, self._observation, self._raw)
 
     async def __aenter__(self) -> Any:
+        self._before_call()
         return await _invoke(self._manager.__aenter__, self._observation, self._raw)
 
     def __exit__(self, *args: Any) -> Any:
@@ -253,13 +266,14 @@ class _RawManager:
 
 
 class _Resource:
-    def __init__(self, resource: Any, endpoint: str, context: _Context, record: Record,
+    def __init__(self, resource: Any, endpoint: str, context: _Context, record: Record, before_call: Callable[[], None],
                  mode: str | None = None, provider: WrapProvider | None = None,
                  background: BackgroundResponses | None = None) -> None:
         self._resource = resource
         self._endpoint = endpoint
         self._context = context
         self._record = record
+        self._before_call = before_call
         self._mode = mode
         self._provider = provider
         self._background = background
@@ -271,7 +285,7 @@ class _Resource:
         elif self._provider == "openrouter" and name in ("send", "send_async"):
             endpoint = "chat"
         elif name in _RAW_MODES:
-            return _Resource(value, self._endpoint, self._context, self._record, name, self._provider)
+            return _Resource(value, self._endpoint, self._context, self._record, self._before_call, name, self._provider)
         else:
             supported = (name in ("create", "stream")
                          or (name == "parse" and self._endpoint in ("responses", "chat", "messages"))
@@ -281,6 +295,20 @@ class _Resource:
             return value
 
         def call(*args: Any, **kwargs: Any) -> Any:
+            resumes_response = self._background is not None and (
+                name == "retrieve" or name == "stream" and (
+                    bool(args) or bool(kwargs.get("response_id"))
+                )
+            )
+
+            def before_call() -> None:
+                if not resumes_response:
+                    self._before_call()
+
+            asynchronous = inspect.iscoroutinefunction(value)
+            if not asynchronous:
+                before_call()
+
             def prepare() -> Observation | None:
                 model = text(kwargs.get("model"), 256)
                 background = None
@@ -306,32 +334,43 @@ class _Resource:
                                          background=background, response_id=response_id)
 
             observation = _safe(prepare)
-            if observation is None:
-                return value(*args, **kwargs)
 
             def convert(result: Any) -> Any:
                 if self._mode == "with_streaming_response":
-                    return _RawManager(result, observation)
+                    return _RawManager(result, observation, before_call)
                 if self._mode == "with_raw_response":
                     observation.raw(result)
                 elif name in ("stream", "generate_content_stream") or kwargs.get("stream") is True:
-                    return _Stream(result, observation)
+                    lazy = name == "stream" or inspect.isgeneratorfunction(value) or inspect.isasyncgenfunction(value)
+                    return _Stream(result, observation, before_call if lazy else None)
                 else:
                     observation.result(result)
                 return result
 
+            if asynchronous:
+                async def execute() -> Any:
+                    before_call()
+                    if observation is None:
+                        return await value(*args, **kwargs)
+                    return await _invoke(value, observation, convert, *args, **kwargs)
+
+                return execute()
+
+            if observation is None:
+                return value(*args, **kwargs)
             return _invoke(value, observation, convert, *args, **kwargs)
 
         return call
 
 
 class _Client:
-    def __init__(self, client: Any, context: _Context, record: Record, section: str = "",
+    def __init__(self, client: Any, context: _Context, record: Record, before_call: Callable[[], None], section: str = "",
                  mode: str | None = None, provider: WrapProvider | None = None,
                  background: BackgroundResponses | None = None) -> None:
         self._client = client
         self._context = context
         self._record = record
+        self._before_call = before_call
         self._section = section
         self._mode = mode
         self._provider = provider
@@ -341,42 +380,42 @@ class _Client:
         value = getattr(self._client, name)
         if self._provider in ("google_ai_studio", "google_vertex_ai"):
             if name == "models":
-                return _Resource(value, "google-models", self._context, self._record, provider=self._provider)
+                return _Resource(value, "google-models", self._context, self._record, self._before_call, provider=self._provider)
             if name == "aio":
-                return _Client(value, self._context, self._record, provider=self._provider,
+                return _Client(value, self._context, self._record, self._before_call, provider=self._provider,
                                background=self._background)
             return value
         if self._provider == "openrouter":
             if self._section == "chat" and name == "completions":
-                return _Resource(value, "chat", self._context, self._record, self._mode, self._provider)
+                return _Resource(value, "chat", self._context, self._record, self._before_call, self._mode, self._provider)
             if name == "chat":
                 if callable(getattr(value, "send", None)):
-                    return _Resource(value, "chat", self._context, self._record, provider=self._provider)
-                return _Client(value, self._context, self._record, "chat", self._mode, self._provider)
+                    return _Resource(value, "chat", self._context, self._record, self._before_call, provider=self._provider)
+                return _Client(value, self._context, self._record, self._before_call, "chat", self._mode, self._provider)
             if name in _RAW_MODES:
-                return _Client(value, self._context, self._record, self._section, name, self._provider)
+                return _Client(value, self._context, self._record, self._before_call, self._section, name, self._provider)
             return value
         if self._section == "beta":
             if name == "messages":
-                return _Resource(value, "messages", self._context, self._record, self._mode)
+                return _Resource(value, "messages", self._context, self._record, self._before_call, self._mode)
             return value
         if name == "beta":
-            return _Client(value, self._context, self._record, "beta", self._mode, background=self._background)
+            return _Client(value, self._context, self._record, self._before_call, "beta", self._mode, background=self._background)
         if name == "chat":
-            return _Client(value, self._context, self._record, "chat", self._mode, background=self._background)
+            return _Client(value, self._context, self._record, self._before_call, "chat", self._mode, background=self._background)
         if name in _RAW_MODES:
-            return _Client(value, self._context, self._record, self._section, name, background=self._background)
+            return _Client(value, self._context, self._record, self._before_call, self._section, name, background=self._background)
         if name == "completions" and self._section == "chat":
-            return _Resource(value, "chat", self._context, self._record, self._mode)
+            return _Resource(value, "chat", self._context, self._record, self._before_call, self._mode)
         if name in ("responses", "embeddings", "messages"):
-            return _Resource(value, name, self._context, self._record, self._mode,
+            return _Resource(value, name, self._context, self._record, self._before_call, self._mode,
                              background=self._background if name == "responses" else None)
         return value
 
     def __enter__(self) -> "_Client":
         value = self._client.__enter__()
         return self if value is self._client else _Client(
-            value, self._context, self._record, self._section, self._mode, self._provider, self._background,
+            value, self._context, self._record, self._before_call, self._section, self._mode, self._provider, self._background,
         )
 
     def __exit__(self, *args: Any) -> Any:
@@ -385,14 +424,14 @@ class _Client:
     async def __aenter__(self) -> "_Client":
         value = await self._client.__aenter__()
         return self if value is self._client else _Client(
-            value, self._context, self._record, self._section, self._mode, self._provider, self._background,
+            value, self._context, self._record, self._before_call, self._section, self._mode, self._provider, self._background,
         )
 
     async def __aexit__(self, *args: Any) -> Any:
         return await self._client.__aexit__(*args)
 
 
-def wrap_client(client: T, context: _Context, record: Record, *, provider: WrapProvider | None = None) -> T:
+def wrap_client(client: T, context: _Context, record: Record, before_call: Callable[[], None], *, provider: WrapProvider | None = None) -> T:
     if provider not in ("google_ai_studio", "google_vertex_ai", "openrouter"):
         provider = None
-    return cast(T, _Client(client, context, record, provider=provider))
+    return cast(T, _Client(client, context, record, before_call, provider=provider))

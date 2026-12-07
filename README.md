@@ -92,6 +92,12 @@ with brello.with_context(logical_request_id=logical_request_id, attempt_index=1,
 
 When your router starts another attempt, reuse the ID, increment the index, and set `attempt_kind` to `"retry"` or `"fallback"`. Events send these values as `logicalRequestId`, `attemptIndex`, and `attemptKind`. A provider SDK's internal retries are included in the wrapped call's duration. Use an opaque ID without personal data or request content.
 
+## Daily budget enforcement
+
+When Brello reports an active daily budget block, a new wrapped provider call raises `BudgetExceededError`. Import it with `from brello import BudgetExceededError`. The error has code `BRELLO_BUDGET_EXCEEDED` and a UTC `expires_at` timestamp. Requests and streams that have already started can finish.
+
+The SDK checks its cached block locally and refreshes configuration in the background. Calls can proceed while the first refresh is pending or after a block expires. Brello makes the decision from aggregated estimated costs. Actual costs can exceed the daily limit because of in-flight requests, aggregation and refresh delays, or connection outages.
+
 ## Configure delivery
 
 | Constructor option | Environment variable | Behavior |

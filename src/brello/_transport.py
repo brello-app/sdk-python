@@ -10,11 +10,14 @@ import hmac
 import http.client
 import json
 import logging
+from math import isfinite
 import random
 import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
+
+from ._budget import BudgetBlock, BudgetExceededError, read_budget
 
 _BATCH_SIZE = 20
 _FLUSH_INTERVAL = 2.0
@@ -26,6 +29,9 @@ _MAX_RESPONSE_BYTES = 64_000
 _MAX_AGE = 60.0
 _MAX_ATTEMPTS = 5
 _REQUEST_TIMEOUT = 3.0
+_CONFIG_INTERVAL = 60.0
+_BUDGET_INTERVAL = 30.0
+_CONFIG_ACTIVE = 120.0
 _LOG = logging.getLogger("brello")
 
 
@@ -118,11 +124,64 @@ class Transport:
         self._circuit_delay = 0.0
         self._failures = 0
         self._next_config_at = 0.0
+        self._config_running = False
+        self._config_timer: threading.Timer | None = None
+        self._config_active_until = 0.0
+        self._budget_supported = False
+        self._budget_block: BudgetBlock | None = None
         self._events_enabled: bool | None = None
         self._collection: Mapping[str, Any] = {}
         self._identity: Mapping[str, Any] = {}
         self._drops: Counter[str] = Counter()
         self._next_drop_log = 0.0
+
+    def before_provider_call(self) -> None:
+        with self._condition:
+            now = time.monotonic()
+            self._config_active_until = now + _CONFIG_ACTIVE
+            self._start_config_locked(now)
+            self._schedule_config_locked()
+            block = self._budget_block
+            if block and time.monotonic() < block.deadline:
+                raise BudgetExceededError(block.expires_at)
+
+    def _start_config_locked(self, now: float) -> None:
+        if self._disabled or self._config_running or now < self._next_config_at:
+            return
+        if self._config_timer:
+            self._config_timer.cancel()
+            self._config_timer = None
+        self._config_running = True
+        self._collection = {}
+        self._identity = {}
+        self._next_config_at = now + (_BUDGET_INTERVAL if self._budget_supported else _CONFIG_INTERVAL)
+        try:
+            threading.Thread(target=self._fetch_config, args=(now,), name="brello-config", daemon=True).start()
+        except RuntimeError:
+            self._config_running = False
+
+    def _schedule_config_locked(self) -> None:
+        if (self._disabled or not self._budget_supported or self._config_running or self._config_timer
+                or self._next_config_at >= self._config_active_until):
+            return
+
+        def refresh() -> None:
+            with self._condition:
+                if self._config_timer is not timer:
+                    return
+                self._config_timer = None
+                now = time.monotonic()
+                if now < self._config_active_until:
+                    self._start_config_locked(now)
+                    self._schedule_config_locked()
+
+        timer = threading.Timer(max(0, self._next_config_at - time.monotonic()), refresh)
+        timer.daemon = True
+        try:
+            timer.start()
+        except RuntimeError:
+            return
+        self._config_timer = timer
 
     def enqueue(self, event: dict[str, Any]) -> None:
         size = len(_json_bytes(event))
@@ -220,35 +279,57 @@ class Transport:
                     self._condition.notify_all()
 
     def _refresh_config(self) -> None:
-        now = time.monotonic()
-        if now < self._next_config_at:
-            return
-        self._collection = {}
-        self._identity = {}
-        self._next_config_at = now + 60
+        with self._condition:
+            self._start_config_locked(time.monotonic())
+            while self._config_running and not self._disabled:
+                self._condition.wait()
+
+    def _fetch_config(self, started: float) -> None:
         try:
             reply = self._request(self._base_url, self._key, "config", None, self._debug)
+            if reply.status == 401:
+                self._disable()
+            elif reply.status == 429:
+                delay = _retry_after(reply.retry_after)
+                if isfinite(delay):
+                    with self._condition:
+                        self._next_config_at = max(self._next_config_at, time.monotonic() + delay)
+            elif 200 <= reply.status < 300:
+                data = _object(reply.data).get("data")
+                if isinstance(data, Mapping):
+                    with self._condition:
+                        self._apply_config_locked(data, started)
         except Exception:
             self._log(logging.DEBUG, "SDK configuration unavailable")
-            return
-        if reply.status == 401:
-            self._disable()
-        elif 200 <= reply.status < 300:
-            data = _object(_object(reply.data).get("data"))
-            self._collection = _object(data.get("collection"))
-            self._identity = _object(_object(data.get("identity")).get("endUser"))
-            events_enabled = self._collection.get("eventsEnabled")
-            if isinstance(events_enabled, bool):
-                self._events_enabled = events_enabled
-            interval = data.get("refreshAfterSeconds")
-            if type(interval) in (int, float) and 0 <= interval <= 86_400:
-                self._next_config_at = time.monotonic() + max(1, interval)
+        finally:
+            with self._condition:
+                self._config_running = False
+                self._schedule_config_locked()
+                self._condition.notify_all()
+
+    def _apply_config_locked(self, data: Mapping[str, Any], started: float) -> None:
+        usable, budget = read_budget(data, started)
+        if usable:
+            self._budget_block = budget
+            self._budget_supported = "budget" in data
+        self._collection = _object(data.get("collection"))
+        self._identity = _object(_object(data.get("identity")).get("endUser"))
+        events_enabled = self._collection.get("eventsEnabled")
+        if isinstance(events_enabled, bool):
+            self._events_enabled = events_enabled
+        interval = data.get("refreshAfterSeconds")
+        delay = _BUDGET_INTERVAL if self._budget_supported else _CONFIG_INTERVAL
+        if type(interval) in (int, float) and 0 <= interval <= 86_400:
+            delay = max(1, interval)
+        self._next_config_at = time.monotonic() + delay * (1 + random.random() * 0.1 if self._budget_supported else 1)
 
     def _event_payload(self, event: dict[str, Any]) -> dict[str, Any]:
         payload = event.copy()
         end_user = payload.pop("endUser", None)
         attributes = payload.pop("attributes", None)
-        collection = self._collection if time.monotonic() < self._next_config_at else {}
+        with self._condition:
+            collection = self._collection if time.monotonic() < self._next_config_at else {}
+            identity = self._identity
         if collection.get("attributesEnabled") is True and attributes:
             payload["attributes"] = attributes
         if collection.get("endUserIdEnabled") is not True or not end_user:
@@ -256,7 +337,6 @@ class Transport:
         if not self._hash_end_user_id:
             payload["endUser"] = end_user
             return payload
-        identity = self._identity
         secret, domain = identity.get("secret"), identity.get("domain")
         identifier = end_user.get("id")
         if (
@@ -352,6 +432,9 @@ class Transport:
     def _disable(self) -> None:
         with self._condition:
             self._disabled = True
+            if self._config_timer:
+                self._config_timer.cancel()
+                self._config_timer = None
             self._bytes -= sum(entry.size for entry in self._pending)
             self._pending.clear()
             self._condition.notify_all()

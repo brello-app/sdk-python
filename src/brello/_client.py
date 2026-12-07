@@ -84,7 +84,12 @@ def _context_fields(end_user: Mapping[str, str] | bool | None, feature: str | No
 
 
 class Brello:
-    """Wrap a provider client and send telemetry in the background."""
+    """Track usage from your server-side provider clients.
+
+    Reuse one Brello instance per project key to share the event queue and
+    configuration cache. Pass a Brello project ingestion key as `api_key`
+    or set `BRELLO_API_KEY`.
+    """
 
     def __init__(
         self, api_key: str | None = None, *, api_base_url: str | None = None,
@@ -131,7 +136,17 @@ class Brello:
         logical_request_id: str | None = None, attempt_index: int | None = None,
         attempt_kind: AttemptKind | None = None,
     ) -> T:
-        """Keep the wrapped provider client's type and normal method signatures."""
+        """Wrap an existing provider client and keep using its normal methods.
+
+        Pass `provider="google_ai_studio"` or `provider="google_vertex_ai"`
+        for Google Gen AI. Set `provider="openrouter"` for an OpenRouter
+        client or an OpenAI client configured to call OpenRouter.
+
+        Usage metadata is queued after calls finish and uploaded in the
+        background. `with_context()` overrides these wrapper defaults.
+        A wrapped method can raise `BudgetExceededError` before sending a new
+        provider request when the project has a current budget block.
+        """
         transport = self._transport
         if not transport:
             return client
@@ -144,7 +159,7 @@ class Brello:
                 values["attributes"] = {"serviceName": self._service_name, **(tags if isinstance(tags, Mapping) else {})}
             return safe_context(values)
 
-        return wrap_client(client, context, transport.enqueue, provider=provider)
+        return wrap_client(client, context, transport.enqueue, transport.before_provider_call, provider=provider)
 
     @contextmanager
     def with_context(
@@ -153,7 +168,17 @@ class Brello:
         logical_request_id: str | None = None, attempt_index: int | None = None,
         attempt_kind: AttemptKind | None = None,
     ) -> Iterator[None]:
-        """Apply event metadata to provider calls inside this context."""
+        """Apply event metadata to calls started in this block.
+
+        Use a regular `with` block around awaited provider calls. Nested blocks
+        inherit omitted fields. Pass `end_user=False` or `attributes=False`
+        to omit those values.
+
+        To group retries and fallbacks, use the same opaque `logical_request_id`
+        of up to 128 characters for every attempt. Use index 1 with
+        `attempt_kind="primary"`. Use indexes 2 through 100 with `"retry"`
+        or `"fallback"`.
+        """
         fields = _context_fields(end_user, feature, attributes, logical_request_id, attempt_index, attempt_kind)
         token = self._context.set({**(self._context.get() or {}), **fields})
         try:
@@ -162,11 +187,19 @@ class Brello:
             self._context.reset(token)
 
     def flush(self, timeout: float = 5.0) -> None:
-        """Wait at most timeout seconds for eligible buffered delivery."""
+        """Wait up to `timeout` seconds for buffered delivery.
+
+        Call after the final response or stream completes and before a
+        short-lived process exits. Use SDK activity in Brello to confirm receipt.
+        """
         if self._transport and math.isfinite(timeout) and timeout > 0:
             self._transport.flush(min(timeout, 60))
 
     async def aflush(self, timeout: float = 5.0) -> None:
-        """Flush without blocking the asyncio event loop."""
+        """Wait for buffered delivery without blocking the asyncio event loop.
+
+        Await this after your final async provider call or stream completes.
+        `timeout` is in seconds, just as in `flush()`.
+        """
         if self._transport:
             await asyncio.to_thread(self.flush, timeout)
