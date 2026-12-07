@@ -48,6 +48,20 @@ Use `client.models` for sync calls or `client.aio.models` for async calls. For a
 
 With [automatic function calling](https://googleapis.github.io/python-genai/#automatic-python-function-support), non-streaming generation exposes only the last tool round's usage. Brello combines streamed tool rounds when Google includes function call history and usable counts for each round. Keep `ignore_call_history` at its default to capture those round boundaries.
 
+## OpenRouter Chat Completions
+
+Pass `provider="openrouter"` to instrument either the official OpenRouter SDK or an OpenAI client configured with `base_url="https://openrouter.ai/api/v1"`. Both clients support sync and async chat calls and streaming.
+
+~~~python
+import os
+from openrouter import OpenRouter
+
+client = brello.wrap(OpenRouter(api_key=os.environ["OPENROUTER_API_KEY"]), provider="openrouter")
+result = client.chat.send(model="openrouter/auto", messages=messages)
+~~~
+
+For the official SDK, use `chat.send_async()` for async calls. Consume streams with the client's context manager and iterator. OpenRouter chat events include any reported model, token counts, generation ID, upstream provider name and credit cost that the client exposes. App-managed retries and fallbacks use the same Brello attempt context as other providers. Tested with `openrouter==1.3.252` and `openai==2.54.0`.
+
 ## Add context
 
 ~~~python

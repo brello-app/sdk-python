@@ -6,9 +6,10 @@ import inspect
 from typing import Any, TypeVar, cast
 
 from ._anthropic import AnthropicObservation, message_text
-from ._google import METHODS as GOOGLE_METHODS, GoogleObservation, GoogleProvider
+from ._google import METHODS as GOOGLE_METHODS, GoogleObservation
 from ._observation import Observation, Record
 from ._openai import BackgroundResponses, OpenAIObservation
+from ._openrouter import OpenRouterObservation, WrapProvider
 from ._telemetry import text
 
 T = TypeVar("T")
@@ -253,7 +254,7 @@ class _RawManager:
 
 class _Resource:
     def __init__(self, resource: Any, endpoint: str, context: _Context, record: Record,
-                 mode: str | None = None, provider: GoogleProvider | None = None,
+                 mode: str | None = None, provider: WrapProvider | None = None,
                  background: BackgroundResponses | None = None) -> None:
         self._resource = resource
         self._endpoint = endpoint
@@ -265,10 +266,12 @@ class _Resource:
 
     def __getattr__(self, name: str) -> Any:
         value = getattr(self._resource, name)
-        if self._provider:
+        if self._provider in ("google_ai_studio", "google_vertex_ai"):
             endpoint = GOOGLE_METHODS.get(name)
+        elif self._provider == "openrouter" and name in ("send", "send_async"):
+            endpoint = "chat"
         elif name in _RAW_MODES:
-            return _Resource(value, self._endpoint, self._context, self._record, name)
+            return _Resource(value, self._endpoint, self._context, self._record, name, self._provider)
         else:
             supported = (name in ("create", "stream")
                          or (name == "parse" and self._endpoint in ("responses", "chat", "messages"))
@@ -289,11 +292,13 @@ class _Resource:
                         return None
                     if response_id or kwargs.get("background") is True:
                         background = self._background
+                if self._provider == "openrouter":
+                    return OpenRouterObservation(model, self._context(), self._record)
                 if model is None and (endpoint != "responses" or self._mode is not None):
                     return None
                 model = model or "unknown"
                 context = self._context()
-                if self._provider:
+                if self._provider in ("google_ai_studio", "google_vertex_ai"):
                     return GoogleObservation(endpoint, model, context, self._record, provider=self._provider)
                 if endpoint == "messages":
                     return AnthropicObservation(model, context, self._record, fast=kwargs.get("speed") == "fast")
@@ -322,7 +327,7 @@ class _Resource:
 
 class _Client:
     def __init__(self, client: Any, context: _Context, record: Record, section: str = "",
-                 mode: str | None = None, provider: GoogleProvider | None = None,
+                 mode: str | None = None, provider: WrapProvider | None = None,
                  background: BackgroundResponses | None = None) -> None:
         self._client = client
         self._context = context
@@ -334,12 +339,22 @@ class _Client:
 
     def __getattr__(self, name: str) -> Any:
         value = getattr(self._client, name)
-        if self._provider:
+        if self._provider in ("google_ai_studio", "google_vertex_ai"):
             if name == "models":
                 return _Resource(value, "google-models", self._context, self._record, provider=self._provider)
             if name == "aio":
                 return _Client(value, self._context, self._record, provider=self._provider,
                                background=self._background)
+            return value
+        if self._provider == "openrouter":
+            if self._section == "chat" and name == "completions":
+                return _Resource(value, "chat", self._context, self._record, self._mode, self._provider)
+            if name == "chat":
+                if callable(getattr(value, "send", None)):
+                    return _Resource(value, "chat", self._context, self._record, provider=self._provider)
+                return _Client(value, self._context, self._record, "chat", self._mode, self._provider)
+            if name in _RAW_MODES:
+                return _Client(value, self._context, self._record, self._section, name, self._provider)
             return value
         if self._section == "beta":
             if name == "messages":
@@ -377,7 +392,7 @@ class _Client:
         return await self._client.__aexit__(*args)
 
 
-def wrap_client(client: T, context: _Context, record: Record, *, provider: GoogleProvider | None = None) -> T:
-    if provider not in ("google_ai_studio", "google_vertex_ai"):
+def wrap_client(client: T, context: _Context, record: Record, *, provider: WrapProvider | None = None) -> T:
+    if provider not in ("google_ai_studio", "google_vertex_ai", "openrouter"):
         provider = None
     return cast(T, _Client(client, context, record, provider=provider))

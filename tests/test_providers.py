@@ -183,3 +183,73 @@ class AnthropicIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["providerRequestId"], "req_message")
         self.assertNotIn("hello", str(row))
         self.assertNotIn("secret", str(row))
+
+
+HAS_OPENROUTER = HAS_PROVIDERS and importlib.util.find_spec("openrouter") is not None
+if HAS_OPENROUTER:
+    from openrouter import OpenRouter
+
+
+@unittest.skipUnless(HAS_OPENROUTER, "Install the SDK test extra to test the official OpenRouter client.")
+class OpenRouterIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_actual_clients_preserve_chat_and_streams(self):
+        capture = Capture()
+        requests = []
+        response = {
+            "id": "gen-router", "model": "openai/version", "created": 1,
+            "system_fingerprint": None, "provider": "ExampleHost", "choices": [],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11, "cost": 0},
+        }
+
+        def serve(request):
+            requests.append(request.url.path)
+            params = json.loads(request.content)
+            if params.get("stream"):
+                chunk = {**response, "object": "chat.completion.chunk"}
+                if params["model"] == "openrouter/error":
+                    chunk["error"] = {"code": 502, "message": "private provider text"}
+                return httpx.Response(200, content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+                                      headers={"Content-Type": "text/event-stream"})
+            result = {**response, "object": "chat.completion"}
+            if params["model"] == "openrouter/no-cost":
+                result["usage"] = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+            return httpx.Response(200, json=result)
+
+        params = {"model": "openrouter/auto", "messages": [{"role": "user", "content": "private prompt"}]}
+        transport = httpx.MockTransport(serve)
+        with sdk_with_request(capture) as sdk, httpx.Client(transport=transport) as sync_http:
+            async with httpx.AsyncClient(transport=transport) as async_http:
+                native = sdk.wrap(OpenRouter(api_key="test-key", client=sync_http, async_client=async_http),
+                                  provider="openrouter")
+                compatible = sdk.wrap(openai.OpenAI(api_key="test-key", base_url="https://openrouter.ai/api/v1",
+                                                    http_client=sync_http), provider="openrouter")
+                self.assertEqual(native.chat.send(**params).id, "gen-router")
+                self.assertEqual(compatible.chat.completions.create(**params).id, "gen-router")
+                with compatible.chat.completions.create(**params, stream=True) as stream:
+                    self.assertEqual([value.id for value in stream], ["gen-router"])
+                with native.chat.send(**params, stream=True) as stream:
+                    self.assertEqual([value.id for value in stream], ["gen-router"])
+                async with await native.chat.send_async(**params, stream=True) as stream:
+                    self.assertEqual((await anext(stream)).id, "gen-router")
+                async with await native.chat.send_async(**{**params, "model": "openrouter/error"}, stream=True) as stream:
+                    self.assertEqual([value.id async for value in stream], ["gen-router"])
+                result = await native.chat.send_async(**{**params, "model": "openrouter/no-cost"})
+                self.assertEqual(result.id, "gen-router")
+                await sdk.aflush()
+
+        self.assertEqual(requests, ["/api/v1/chat/completions"] * 7)
+        events = capture.events
+        self.assertEqual([event["status"] for event in events],
+                         ["success", "success", "success", "success", "cancelled", "error", "success"])
+        self.assertNotIn("reportedCostCredits", events[6])
+        self.assertEqual(events[6]["usage"], {"inputTokens": 8, "outputTokens": 3})
+        for event in events[:6]:
+            self.assertEqual((event["provider"], event["endpointKind"]), ("openrouter", "chat"))
+            self.assertEqual(event["model"], "openai/version")
+            self.assertEqual(event["resolvedModel"], "openai/version")
+            self.assertEqual(event["providerRequestId"], "gen-router")
+            self.assertEqual(event["reportedCostCredits"], 0)
+        self.assertEqual(events[0]["requestedModel"], "openrouter/auto")
+        self.assertEqual(events[1]["routedProvider"], "ExampleHost")
+        self.assertEqual(events[3]["usage"], {"inputTokens": 8, "outputTokens": 3})
+        self.assertNotRegex(json.dumps(events), "private prompt|private provider text|test-key")

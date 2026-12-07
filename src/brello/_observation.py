@@ -17,7 +17,7 @@ _ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]+", re.ASCII)
 class Observation:
     request_id_header: str | None = None
 
-    def __init__(self, endpoint: str, model: str, context: dict[str, Any], record: Record, *, provider: str) -> None:
+    def __init__(self, endpoint: str, model: str | None, context: dict[str, Any], record: Record, *, provider: str) -> None:
         self.endpoint = endpoint
         self._provider = provider
         self._requested_model = model
@@ -92,6 +92,9 @@ class Observation:
     def _billing(self) -> dict[str, str]:
         return {"serviceTier": self._service_tier} if self._service_tier else {}
 
+    def _provider_metadata(self) -> dict[str, Any]:
+        return {}
+
     def _normalized_usage(self) -> dict[str, Any] | None:
         return read_usage(self.endpoint, self._usage)
 
@@ -104,11 +107,12 @@ class Observation:
         request_id = self._request_id or text(field(reason, "request_id"), 256)
         event = {
             **self._context,
+            **self._provider_metadata(),
             "id": self._event_id(),
             "type": "llm.request",
             "provider": self._provider,
             "endpointKind": self.endpoint,
-            "model": self._resolved_model if self._resolved_model is not None else self._requested_model,
+            "model": self._resolved_model if self._resolved_model is not None else (self._requested_model or "unknown"),
             "occurredAt": self._occurred_at,
             "durationMs": round(max(0, time.monotonic() - self._started) * 1000),
             "status": status,

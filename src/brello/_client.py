@@ -14,7 +14,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 from zlib import crc32
 
-from ._google import GoogleProvider
+from ._openrouter import WrapProvider
 from ._telemetry import safe_context, text
 from ._transport import Transport
 from ._wrap import wrap_client
@@ -127,7 +127,7 @@ class Brello:
     def wrap(
         self, client: T, *, end_user: Mapping[str, str] | bool | None = None, feature: str | None = None,
         attributes: Mapping[str, str | int | float | bool] | bool | None = None,
-        provider: GoogleProvider | None = None,
+        provider: WrapProvider | None = None,
         logical_request_id: str | None = None, attempt_index: int | None = None,
         attempt_kind: AttemptKind | None = None,
     ) -> T:
