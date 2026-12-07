@@ -306,6 +306,8 @@ class _Resource:
                     self._before_call()
 
             asynchronous = inspect.iscoroutinefunction(value)
+            antseed = self._provider == "antseed"
+            streamed = name == "stream" or kwargs.get("stream") is True
             if not asynchronous:
                 before_call()
 
@@ -329,11 +331,32 @@ class _Resource:
                 if self._provider in ("google_ai_studio", "google_vertex_ai"):
                     return GoogleObservation(endpoint, model, context, self._record, provider=self._provider)
                 if endpoint == "messages":
-                    return AnthropicObservation(model, context, self._record, fast=kwargs.get("speed") == "fast")
+                    return AnthropicObservation(model, context, self._record, fast=kwargs.get("speed") == "fast",
+                                                provider="antseed" if antseed else "anthropic")
                 return OpenAIObservation(endpoint, model, context, self._record,
-                                         background=background, response_id=response_id)
+                                         background=background, response_id=response_id,
+                                         provider="antseed" if antseed else "openai")
 
             observation = _safe(prepare)
+            method = value
+            if observation is not None and antseed:
+                observation.streamed = streamed
+                if name == "create" and self._mode is None and not streamed:
+                    raw_create = _safe(lambda: self._resource.with_raw_response.create)
+                    if callable(raw_create):
+                        def parse_raw(raw: Any) -> Any:
+                            _safe(observation.response_headers, raw)
+                            return raw.parse()
+
+                        def create_with_headers(*args: Any, **kwargs: Any) -> Any:
+                            raw = raw_create(*args, **kwargs)
+                            if inspect.isawaitable(raw):
+                                async def parse_async() -> Any:
+                                    return parse_raw(await raw)
+                                return parse_async()
+                            return parse_raw(raw)
+
+                        method = create_with_headers
 
             def convert(result: Any) -> Any:
                 if self._mode == "with_streaming_response":
@@ -352,13 +375,13 @@ class _Resource:
                     before_call()
                     if observation is None:
                         return await value(*args, **kwargs)
-                    return await _invoke(value, observation, convert, *args, **kwargs)
+                    return await _invoke(method, observation, convert, *args, **kwargs)
 
                 return execute()
 
             if observation is None:
                 return value(*args, **kwargs)
-            return _invoke(value, observation, convert, *args, **kwargs)
+            return _invoke(method, observation, convert, *args, **kwargs)
 
         return call
 
@@ -394,6 +417,15 @@ class _Client:
                 return _Client(value, self._context, self._record, self._before_call, "chat", self._mode, self._provider)
             if name in _RAW_MODES:
                 return _Client(value, self._context, self._record, self._before_call, self._section, name, self._provider)
+            return value
+        if self._provider == "antseed":
+            if name in _RAW_MODES:
+                return _Client(value, self._context, self._record, self._before_call, self._section, name, self._provider)
+            if name == "chat":
+                return _Client(value, self._context, self._record, self._before_call, "chat", self._mode, self._provider)
+            if name in ("responses", "messages") or (self._section == "chat" and name == "completions"):
+                endpoint = "chat" if name == "completions" else name
+                return _Resource(value, endpoint, self._context, self._record, self._before_call, self._mode, self._provider)
             return value
         if self._section == "beta":
             if name == "messages":
@@ -432,6 +464,6 @@ class _Client:
 
 
 def wrap_client(client: T, context: _Context, record: Record, before_call: Callable[[], None], *, provider: WrapProvider | None = None) -> T:
-    if provider not in ("google_ai_studio", "google_vertex_ai", "openrouter"):
+    if provider not in ("google_ai_studio", "google_vertex_ai", "openrouter", "antseed"):
         provider = None
     return cast(T, _Client(client, context, record, before_call, provider=provider))

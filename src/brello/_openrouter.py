@@ -7,7 +7,7 @@ from ._google import GoogleProvider
 from ._observation import Observation, Record
 from ._telemetry import count, field, text
 
-WrapProvider = GoogleProvider | Literal["openrouter"]
+WrapProvider = GoogleProvider | Literal["openrouter", "antseed"]
 
 
 class OpenRouterObservation(Observation):

@@ -74,8 +74,8 @@ class OpenAIObservation(Observation):
     request_id_header = "x-request-id"
 
     def __init__(self, endpoint: str, model: str, context: dict[str, Any], record: Record,
-                 *, background: BackgroundResponses | None, response_id: str | None) -> None:
-        super().__init__(endpoint, model, context, record, provider="openai")
+                 *, background: BackgroundResponses | None, response_id: str | None, provider: str = "openai") -> None:
+        super().__init__(endpoint, model, context, record, provider=provider)
         self._background = background
         self._response_id = response_id
 

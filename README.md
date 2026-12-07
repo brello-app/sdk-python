@@ -62,6 +62,57 @@ result = client.chat.send(model="openrouter/auto", messages=messages)
 
 For the official SDK, use `chat.send_async()` for async calls. Consume streams with the client's context manager and iterator. OpenRouter chat events include any reported model, token counts, generation ID, upstream provider name and credit cost that the client exposes. App-managed retries and fallbacks use the same Brello attempt context as other providers. Tested with `openrouter==1.3.252` and `openai==2.54.0`.
 
+## Antseed
+
+Wrap an OpenAI or Anthropic client with `provider="antseed"` to track requests through an Antseed gateway or local buyer proxy. Configure the approved gateway origin separately in your deployment, such as `https://gateway.example.com` with no path or trailing slash.
+
+```python
+import os
+
+import httpx
+from openai import OpenAI
+
+mode = os.getenv("ANTSEED_MODE", "gateway")
+if mode not in ("gateway", "local"):
+    raise ValueError("Set ANTSEED_MODE to gateway or local.")
+
+configured_url = os.getenv("ANTSEED_BASE_URL", "").strip()
+if mode == "gateway" and not configured_url:
+    raise ValueError("Set ANTSEED_BASE_URL to your Antseed gateway URL.")
+
+url = httpx.URL(configured_url or "http://localhost:8377/v1")
+loopback = url.host in ("localhost", "127.0.0.1", "::1")
+valid_endpoint = (
+    url.scheme == "https" if mode == "gateway"
+    else loopback and url.scheme in ("http", "https")
+)
+if (
+    not valid_endpoint or not url.host or url.userinfo or url.query or url.fragment
+    or url.raw_path not in (b"/v1", b"/v1/")
+):
+    raise ValueError("Use an HTTPS gateway URL or a loopback proxy URL ending in /v1.")
+
+origin = f"{url.scheme}://{url.netloc.decode('ascii')}"
+if mode == "gateway" and origin != os.getenv("ANTSEED_TRUSTED_GATEWAY_ORIGIN", "").strip():
+    raise ValueError("ANTSEED_BASE_URL must match the trusted Antseed gateway origin.")
+
+api_key = "antseed" if mode == "local" else os.getenv("ANTSEED_API_KEY", "").strip()
+if not api_key:
+    raise ValueError("Set ANTSEED_API_KEY for your gateway.")
+
+with brello.wrap(
+    OpenAI(api_key=api_key, base_url=str(url), http_client=httpx.Client(follow_redirects=False)),
+    provider="antseed",
+) as client:
+    response = client.chat.completions.create(
+        model="kimi-k2.6", messages=[{"role": "user", "content": "Hello"}],
+    )
+```
+
+Set `ANTSEED_MODE=local` to use the local buyer proxy. Its default URL is `http://localhost:8377/v1`, and the example uses a placeholder key. For Anthropic, use the validated `origin` as `base_url` and pass the key as `auth_token`. Use an `httpx.AsyncClient(follow_redirects=False)` with async provider clients.
+
+Brello records USD estimates from Antseed response headers or calculates streamed costs from token usage and the serving seller's rates. For streaming Chat Completions, use `stream_options={"include_usage": True}`. Supported endpoints are OpenAI Chat Completions and Responses, and Anthropic Messages. Stream estimates require both pricing headers and final usage.
+
 ## Add context
 
 ~~~python

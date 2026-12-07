@@ -16,8 +16,8 @@ def message_text(event: Any) -> str | None:
 class AnthropicObservation(Observation):
     request_id_header = "request-id"
 
-    def __init__(self, model: str, context: dict[str, Any], record: Record, *, fast: bool) -> None:
-        super().__init__("messages", model, context, record, provider="anthropic")
+    def __init__(self, model: str, context: dict[str, Any], record: Record, *, fast: bool, provider: str = "anthropic") -> None:
+        super().__init__("messages", model, context, record, provider=provider)
         self._fast = fast
 
     def _metadata(self, result: Any) -> None:

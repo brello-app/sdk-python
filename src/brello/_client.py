@@ -140,7 +140,8 @@ class Brello:
 
         Pass `provider="google_ai_studio"` or `provider="google_vertex_ai"`
         for Google Gen AI. Set `provider="openrouter"` for an OpenRouter
-        client or an OpenAI client configured to call OpenRouter.
+        client or an OpenAI client configured to call OpenRouter. Set
+        `provider="antseed"` for OpenAI or Anthropic clients routed to Antseed.
 
         Usage metadata is queued after calls finish and uploaded in the
         background. `with_context()` overrides these wrapper defaults.

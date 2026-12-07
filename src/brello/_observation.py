@@ -8,6 +8,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from ._antseed import AntseedPricing
 from ._telemetry import count, field, read_usage, text
 
 Record = Callable[[dict[str, Any]], None]
@@ -29,6 +30,8 @@ class Observation:
         self._usage: Any = None
         self._request_id: str | None = None
         self._service_tier: str | None = None
+        self._antseed: AntseedPricing | None = None
+        self.streamed = False
         self.done = False
 
     def _metadata(self, result: Any) -> None:
@@ -53,18 +56,24 @@ class Observation:
         else:
             self._emit("success", use_usage=True)
 
-    def _read_request_id(self, value: Any) -> None:
+    def response_headers(self, value: Any) -> None:
         headers = field(value, "headers")
-        if self.request_id_header and headers is not None and not self._request_id:
+        if headers is None:
+            return
+        if self._provider == "antseed":
+            self._antseed = AntseedPricing.from_headers(headers)
+            self._request_id = self._request_id or self._antseed.request_id
+        if self.request_id_header and not self._request_id:
             self._request_id = text(headers.get(self.request_id_header), 256)
 
     def stream_headers(self, stream: Any) -> None:
-        if self.request_id_header:
-            self._read_request_id(field(stream, "response"))
-            self._read_request_id(field(field(stream, "_raw_stream"), "response"))
+        self.streamed = True
+        if self.request_id_header or self._provider == "antseed":
+            self.response_headers(field(stream, "response"))
+            self.response_headers(field(field(stream, "_raw_stream"), "response"))
 
     def raw(self, value: Any) -> None:
-        self._read_request_id(value)
+        self.response_headers(value)
         self.finish("success")
 
     def chunk(self, value: Any) -> None:
@@ -118,6 +127,11 @@ class Observation:
             "status": status,
             "usage": self._normalized_usage() if use_usage else None,
         }
+        if self._antseed:
+            if self._antseed.peer_id:
+                event["routedProvider"] = self._antseed.peer_id
+            if estimate := self._antseed.estimate(event["usage"], self.streamed):
+                event["costEstimate"] = estimate
         if self._requested_model:
             event["requestedModel"] = self._requested_model
         if self._resolved_model:
