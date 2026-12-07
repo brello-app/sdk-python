@@ -29,7 +29,7 @@ _LOG = logging.getLogger("brello")
 try:
     _VERSION = version("brello-sdk")
 except PackageNotFoundError:
-    _VERSION = "0.0.1"
+    _VERSION = "0.0.2"
 
 
 @dataclass(frozen=True)
