@@ -4,6 +4,7 @@ import base64
 from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
@@ -16,6 +17,7 @@ import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from ._budget import BudgetBlock, BudgetExceededError, read_budget
 
@@ -26,6 +28,7 @@ _MAX_BUFFER_BYTES = 2 * 1024 * 1024
 _MAX_EVENT_BYTES = 64_000
 _MAX_BATCH_BYTES = 256_000
 _MAX_RESPONSE_BYTES = 64_000
+_MAX_CONFIG_BYTES = 2_000_000
 _MAX_AGE = 60.0
 _MAX_ATTEMPTS = 5
 _REQUEST_TIMEOUT = 3.0
@@ -33,6 +36,7 @@ _CONFIG_INTERVAL = 60.0
 _BUDGET_INTERVAL = 30.0
 _CONFIG_ACTIVE = 120.0
 _LOG = logging.getLogger("brello")
+_config_headers = threading.local()
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -59,6 +63,11 @@ def _request(base_url: str, key: str, path: str, body: bytes | None, debug: bool
     connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     connection = connection_type(url.hostname, url.port, timeout=_REQUEST_TIMEOUT)
     headers = {"Authorization": "Bearer " + key}
+    if path == "config":
+        headers["X-Brello-User-Controls"] = "1"
+        receipt = getattr(_config_headers, "receipt", None)
+        if receipt:
+            headers["X-Brello-Control-Receipt"] = receipt
     if body is not None:
         headers["Content-Type"] = "application/json"
     try:
@@ -66,11 +75,12 @@ def _request(base_url: str, key: str, path: str, body: bytes | None, debug: bool
         with connection.getresponse() as response:
             data = None
             if (path == "config" and 200 <= response.status < 300) or (debug and response.status in (202, 422)):
+                limit = _MAX_CONFIG_BYTES if path == "config" else _MAX_RESPONSE_BYTES
                 deadline = time.monotonic() + _REQUEST_TIMEOUT
                 raw = bytearray()
                 try:
-                    while time.monotonic() < deadline and len(raw) <= _MAX_RESPONSE_BYTES:
-                        chunk = response.read1(min(8192, _MAX_RESPONSE_BYTES + 1 - len(raw)))
+                    while time.monotonic() < deadline and len(raw) <= limit:
+                        chunk = response.read1(min(8192, limit + 1 - len(raw)))
                         if not chunk:
                             data = json.loads(raw)
                             break
@@ -129,13 +139,16 @@ class Transport:
         self._config_active_until = 0.0
         self._budget_supported = False
         self._budget_block: BudgetBlock | None = None
+        self._user_blocks: dict[str, tuple[BudgetBlock, str]] = {}
+        self._observed_blocks: Counter[str] = Counter()
+        self._control_receipt: str | None = None
         self._events_enabled: bool | None = None
         self._collection: Mapping[str, Any] = {}
         self._identity: Mapping[str, Any] = {}
         self._drops: Counter[str] = Counter()
         self._next_drop_log = 0.0
 
-    def before_provider_call(self) -> None:
+    def before_provider_call(self, user: Mapping[str, str] | None = None) -> None:
         with self._condition:
             now = time.monotonic()
             self._config_active_until = now + _CONFIG_ACTIVE
@@ -144,6 +157,27 @@ class Transport:
             block = self._budget_block
             if block and time.monotonic() < block.deadline:
                 raise BudgetExceededError(block.expires_at)
+            if not user or not self._user_blocks or self._disabled or self._collection.get("endUserIdEnabled") is not True:
+                return
+            kind = "id" if user.get("id") else "name"
+            value = user.get("id") or user.get("name")
+            if self._hash_end_user_id:
+                identifier, secret, domain = user.get("id"), self._identity.get("secret"), self._identity.get("domain")
+                if not identifier or not isinstance(secret, str) or not isinstance(domain, str):
+                    return
+                try:
+                    key = base64.b64decode(secret + "=", altchars=b"-_", validate=True)
+                except ValueError:
+                    return
+                kind = "hash"
+                value = hmac.new(key, (domain + "\0" + identifier).encode(), hashlib.sha256).hexdigest()
+            if value:
+                token = hmac.new(self._key.encode(), "\0".join(("brello:user-control:v1", kind, "1", value)).encode(), hashlib.sha256).hexdigest()
+                restriction = self._user_blocks.get(token)
+                if restriction and time.monotonic() < restriction[0].deadline:
+                    block, block_id = restriction
+                    self._observed_blocks[block_id] = min(1_000_000, self._observed_blocks[block_id] + 1)
+                    raise BudgetExceededError(block.expires_at, "end_user")
 
     def _start_config_locked(self, now: float) -> None:
         if self._disabled or self._config_running or now < self._next_config_at:
@@ -286,6 +320,13 @@ class Transport:
 
     def _fetch_config(self, started: float) -> None:
         try:
+            with self._condition:
+                if not self._control_receipt and self._observed_blocks:
+                    entries = [{"blockId": key, "count": value} for key, value in list(self._observed_blocks.items())[:16]]
+                    for item in entries:
+                        del self._observed_blocks[item["blockId"]]
+                    self._control_receipt = json.dumps({"id": str(uuid4()), "entries": entries}, separators=(",", ":"))
+                _config_headers.receipt = self._control_receipt
             reply = self._request(self._base_url, self._key, "config", None, self._debug)
             if reply.status == 401:
                 self._disable()
@@ -295,6 +336,7 @@ class Transport:
                     with self._condition:
                         self._next_config_at = max(self._next_config_at, time.monotonic() + delay)
             elif 200 <= reply.status < 300:
+                self._control_receipt = None
                 data = _object(reply.data).get("data")
                 if isinstance(data, Mapping):
                     with self._condition:
@@ -302,6 +344,7 @@ class Transport:
         except Exception:
             self._log(logging.DEBUG, "SDK configuration unavailable")
         finally:
+            _config_headers.receipt = None
             with self._condition:
                 self._config_running = False
                 self._schedule_config_locked()
@@ -311,7 +354,22 @@ class Transport:
         usable, budget = read_budget(data, started)
         if usable:
             self._budget_block = budget
-            self._budget_supported = "budget" in data
+            self._budget_supported = "budget" in data or isinstance(data.get("userRestrictions"), list)
+        restrictions: dict[str, tuple[BudgetBlock, str]] = {}
+        entries = data.get("userRestrictions")
+        if isinstance(entries, list):
+            for raw in entries:
+                item = _object(raw)
+                token, expires, block_id = item.get("token"), item.get("expiresAt"), item.get("blockId")
+                if not isinstance(token, str) or len(token) != 64 or not isinstance(expires, str) or not isinstance(block_id, str):
+                    continue
+                try:
+                    ttl = (datetime.fromisoformat(expires) - datetime.fromisoformat(data["serverTime"])).total_seconds()
+                except (ValueError, TypeError, KeyError):
+                    continue
+                if 0 < ttl <= 90:
+                    restrictions[token] = (BudgetBlock(expires, started + ttl), block_id)
+        self._user_blocks = restrictions
         self._collection = _object(data.get("collection"))
         self._identity = _object(_object(data.get("identity")).get("endUser"))
         events_enabled = self._collection.get("eventsEnabled")

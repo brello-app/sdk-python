@@ -18,8 +18,9 @@ class BudgetExceededError(Exception):
 
     code = "BRELLO_BUDGET_EXCEEDED"
 
-    def __init__(self, expires_at: str) -> None:
-        super().__init__("The Brello project daily budget has been exceeded.")
+    def __init__(self, expires_at: str, scope: str = "project") -> None:
+        super().__init__("Brello has temporarily restricted this end user." if scope == "end_user" else "The Brello project daily budget has been exceeded.")
+        self.scope = scope
         self.expires_at = expires_at
 
 

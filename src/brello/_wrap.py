@@ -1,7 +1,7 @@
 """Observe supported provider calls without replacing their protocol or consuming their bodies."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import inspect
 from typing import Any, TypeVar, cast
 
@@ -266,7 +266,7 @@ class _RawManager:
 
 
 class _Resource:
-    def __init__(self, resource: Any, endpoint: str, context: _Context, record: Record, before_call: Callable[[], None],
+    def __init__(self, resource: Any, endpoint: str, context: _Context, record: Record, before_call: Callable[[Mapping[str, str] | None], None],
                  mode: str | None = None, provider: WrapProvider | None = None,
                  background: BackgroundResponses | None = None) -> None:
         self._resource = resource
@@ -301,9 +301,10 @@ class _Resource:
                 )
             )
 
+            call_context = _safe(self._context) or {}
             def before_call() -> None:
                 if not resumes_response:
-                    self._before_call()
+                    self._before_call(call_context.get("endUser"))
 
             asynchronous = inspect.iscoroutinefunction(value)
             antseed = self._provider == "antseed"
@@ -323,11 +324,11 @@ class _Resource:
                     if response_id or kwargs.get("background") is True:
                         background = self._background
                 if self._provider == "openrouter":
-                    return OpenRouterObservation(model, self._context(), self._record)
+                    return OpenRouterObservation(model, call_context, self._record)
                 if model is None and (endpoint != "responses" or self._mode is not None):
                     return None
                 model = model or "unknown"
-                context = self._context()
+                context = call_context
                 if self._provider in ("google_ai_studio", "google_vertex_ai"):
                     return GoogleObservation(endpoint, model, context, self._record, provider=self._provider)
                 if endpoint == "messages":
@@ -387,7 +388,7 @@ class _Resource:
 
 
 class _Client:
-    def __init__(self, client: Any, context: _Context, record: Record, before_call: Callable[[], None], section: str = "",
+    def __init__(self, client: Any, context: _Context, record: Record, before_call: Callable[[Mapping[str, str] | None], None], section: str = "",
                  mode: str | None = None, provider: WrapProvider | None = None,
                  background: BackgroundResponses | None = None) -> None:
         self._client = client
@@ -463,7 +464,7 @@ class _Client:
         return await self._client.__aexit__(*args)
 
 
-def wrap_client(client: T, context: _Context, record: Record, before_call: Callable[[], None], *, provider: WrapProvider | None = None) -> T:
+def wrap_client(client: T, context: _Context, record: Record, before_call: Callable[[Mapping[str, str] | None], None], *, provider: WrapProvider | None = None) -> T:
     if provider not in ("google_ai_studio", "google_vertex_ai", "openrouter", "antseed"):
         provider = None
     return cast(T, _Client(client, context, record, before_call, provider=provider))

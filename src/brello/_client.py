@@ -160,7 +160,8 @@ class Brello:
                 values["attributes"] = {"serviceName": self._service_name, **(tags if isinstance(tags, Mapping) else {})}
             return safe_context(values)
 
-        return wrap_client(client, context, transport.enqueue, transport.before_provider_call, provider=provider)
+        return wrap_client(client, context, transport.enqueue,
+                           transport.before_provider_call, provider=provider)
 
     @contextmanager
     def with_context(
